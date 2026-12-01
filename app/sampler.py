@@ -31,6 +31,7 @@ from typing import Callable, Dict, Optional
 
 from .config import Settings
 from .models import EvictedMarker, SpanIn, TraceState
+from .probes import ProbeRegistry
 from .storage import ArchiveStore
 
 
@@ -44,10 +45,12 @@ class TailSampler:
         store: ArchiveStore,
         settings: Settings,
         clock: Callable[[], int] = _now_ms,
+        probes: Optional[ProbeRegistry] = None,
     ) -> None:
         self._store = store
         self._settings = settings
         self._clock = clock
+        self._probes = probes if probes is not None else ProbeRegistry(clock)
         self._lock = threading.RLock()
         self._traces: Dict[str, TraceState] = {}
         self._evicted: Dict[str, EvictedMarker] = {}
@@ -55,6 +58,10 @@ class TailSampler:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.last_error: Optional[str] = None
+
+    @property
+    def probes(self) -> ProbeRegistry:
+        return self._probes
 
     # -- lifecycle -----------------------------------------------------------
     def start(self) -> None:
@@ -208,19 +215,34 @@ class TailSampler:
                 error_spans = trace.error_spans
                 trace_id = trace.trace_id
 
-            now = self._clock()
+            # Before the first byte is handed to SQLite, ask the probe
+            # registry whether this write belongs to a rollout probe.  This
+            # happens outside the sampler lock so registration never waits.
+            token, now = self._probes.begin_write(trace_id)
+
+            inserted = 0
+            inserted_services: frozenset = frozenset()
+            committed = False
+            error: Optional[str] = None
             try:
-                inserted = self._store.write_trace(
+                inserted, inserted_services = self._write_batch(
                     trace_id,
                     batch,
                     dropped_spans=dropped_spans,
                     error_spans=error_spans,
                     archived_at_ms=now,
                 )
-                error: Optional[str] = None
+                committed = True
             except Exception as exc:
-                inserted = 0
                 error = repr(exc)
+            finally:
+                # Evidence only exists for a batch that committed; a failed
+                # or rolled-back write teaches the probe nothing.
+                self._probes.write_finished(
+                    token,
+                    success=committed,
+                    inserted_services=tuple(inserted_services),
+                )
 
             with self._lock:
                 trace.flushing = False
@@ -258,6 +280,32 @@ class TailSampler:
                     "retry": True,
                     "dropped": trace.dropped,
                 }
+
+    def _write_batch(
+        self,
+        trace_id: str,
+        batch: list,
+        *,
+        dropped_spans: int,
+        error_spans: int,
+        archived_at_ms: int,
+    ) -> tuple:
+        """Commit one batch, returning (inserted_count, inserted_services).
+
+        ``write_trace`` may return a plain int (test doubles, custom stores)
+        or an ``ArchiveStore.WriteResult`` carrying the services whose rows
+        were genuinely inserted.  Only the latter can back probe evidence.
+        """
+        result = self._store.write_trace(
+            trace_id,
+            batch,
+            dropped_spans=dropped_spans,
+            error_spans=error_spans,
+            archived_at_ms=archived_at_ms,
+        )
+        return int(result), frozenset(
+            getattr(result, "inserted_services", frozenset())
+        )
 
     def _retry_delay_ms(self, trace: TraceState) -> int:
         base = self._settings.retry_base_ms
@@ -372,6 +420,7 @@ class TailSampler:
                 "staged_spans": self._staged_spans,
                 "max_staged_spans": self._settings.max_staged_spans,
                 "eviction_markers": len(self._evicted),
+                "probes": self._probes.count(),
                 "retention_ms": self._settings.retention_ms,
                 "last_error": self.last_error,
             }

@@ -6,10 +6,11 @@ from contextlib import asynccontextmanager
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from .config import Settings
 from .models import SpanIn
+from .probes import ProbeExistsError
 from .sampler import TailSampler
 from .storage import ArchiveStore
 
@@ -25,6 +26,37 @@ class BatchOut(BaseModel):
     evicted: int
     write_failed: int
     results: List[dict]
+
+
+class ProbeIn(BaseModel):
+    """Register a synthetic rollout probe.
+
+    ``wait_ms`` is counted from the moment registration succeeds; the spans
+    of the probe are reported through the normal ``/spans`` endpoint.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    trace_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        validation_alias=AliasChoices("trace_id", "traceId"),
+    )
+    expected_services: List[str] = Field(
+        ...,
+        min_length=1,
+        max_length=512,
+        validation_alias=AliasChoices(
+            "expected_services", "expectedServices"
+        ),
+    )
+    wait_ms: int = Field(
+        ...,
+        ge=1,
+        le=86_400_000,
+        validation_alias=AliasChoices("wait_ms", "waitMs"),
+    )
 
 
 def _http_status(result: dict) -> int:
@@ -118,5 +150,37 @@ def create_app(
     @app.get("/traces")
     def recent_traces(limit: int = Query(default=50, ge=1, le=500)) -> dict:
         return {"traces": store.recent_traces(limit)}
+
+    @app.post("/probes", status_code=status.HTTP_201_CREATED)
+    def register_probe(body: ProbeIn) -> dict:
+        """Register a rollout probe; the wait starts when this returns 201."""
+        try:
+            return sampler.probes.register(
+                body.trace_id, body.expected_services, body.wait_ms
+            )
+        except ProbeExistsError:
+            # A probe must not be retargeted: its window and evidence are
+            # tied to one registration.  Use a fresh trace id per rollout.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "message": "probe already registered for trace",
+                    "trace_id": body.trace_id,
+                },
+            )
+
+    @app.get("/probes")
+    def list_probes() -> dict:
+        return {"probes": sampler.probes.list()}
+
+    @app.get("/probes/{probe_id}")
+    def get_probe(probe_id: str) -> dict:
+        probe = sampler.probes.get(probe_id)
+        if probe is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"message": "probe not found", "probe_id": probe_id},
+            )
+        return probe
 
     return app

@@ -14,7 +14,7 @@ import json
 import os
 import sqlite3
 import threading
-from typing import Iterable, List, Optional, Sequence
+from typing import Iterable, List, Optional, Sequence, Set
 
 from .models import SpanIn
 
@@ -48,6 +48,28 @@ CREATE TABLE IF NOT EXISTS spans (
 CREATE INDEX IF NOT EXISTS idx_spans_parent
     ON spans (trace_id, parent_span_id);
 """
+
+
+class WriteResult(int):
+    """Number of rows really inserted, tagged with the services they belong to.
+
+    Subclasses ``int`` so existing callers that only need the count keep
+    working, while still carrying the per-service evidence the rollout probe
+    needs.  ``INSERT OR IGNORE`` no-ops are not counted and not tagged.
+    """
+
+    inserted_services: frozenset
+
+    def __new__(
+        cls, inserted: int, inserted_services: Iterable[str] = ()
+    ) -> "WriteResult":
+        obj = super().__new__(cls, inserted)
+        obj.inserted_services = frozenset(inserted_services)
+        return obj
+
+    @property
+    def inserted(self) -> int:
+        return int(self)
 
 
 class ArchiveStore:
@@ -105,15 +127,17 @@ class ArchiveStore:
         dropped_spans: int,
         error_spans: int,
         archived_at_ms: int,
-    ) -> int:
+    ) -> "WriteResult":
         """Atomically persist a trace and its new spans.
 
         ``spans`` may contain segments that are already archived; they are
-        ignored.  Returns the number of spans newly inserted.  Any failure
-        rolls the whole transaction back and propagates.
+        ignored.  Returns the number of newly inserted rows (a plain int for
+        all numeric purposes) tagged with the services those rows belong to.
+        Any failure rolls the whole transaction back and propagates.
         """
         conn = self._conn()
         inserted = 0
+        inserted_services: Set[str] = set()
         try:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
@@ -166,6 +190,8 @@ class ArchiveStore:
                     ),
                 )
                 inserted += cur.rowcount
+                if cur.rowcount:
+                    inserted_services.add(span.service)
             total = conn.execute(
                 "SELECT COUNT(*) FROM spans WHERE trace_id = ?", (trace_id,)
             ).fetchone()[0]
@@ -180,7 +206,7 @@ class ArchiveStore:
             except sqlite3.Error:
                 pass
             raise
-        return inserted
+        return WriteResult(inserted, inserted_services)
 
     # -- reads ---------------------------------------------------------------
     def get_trace(self, trace_id: str) -> Optional[dict]:

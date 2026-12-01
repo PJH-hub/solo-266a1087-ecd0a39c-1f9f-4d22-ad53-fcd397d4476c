@@ -6,3 +6,4 @@ tests
 data
 .venv
 README.md
+scripts/__pycache__
